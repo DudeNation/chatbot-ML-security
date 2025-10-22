@@ -7,6 +7,7 @@ from llama_index.core.memory import ChatMemoryBuffer
 import logging
 import glob
 import os
+import time
 from dotenv import load_dotenv
 from chainlit.types import ThreadDict
 from chainlit.input_widget import Select, Switch, Slider
@@ -20,6 +21,8 @@ from typing import Dict, Any, List, Optional, Tuple
 import colorama
 from colorama import Fore, Back, Style
 from pathlib import Path
+import signal
+import atexit
 
 # Import modules
 from modules.index_manager import update_indices_if_needed
@@ -46,24 +49,130 @@ from modules.query_engine import (
 # Load environment variables
 load_dotenv()
 
-# Set up logging
-logging.basicConfig(level=logging.INFO)
+# Set up logging with better formatting
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
 logger = logging.getLogger(__name__)
+
+# Connection and timeout settings for better stability
+DEFAULT_TIMEOUT = 30  # Default timeout for HTTP requests (seconds)
+MAX_RETRIES = 3  # Maximum retry attempts for failed operations
+RETRY_DELAY = 2  # Delay between retries (seconds)
+CONNECTION_POOL_SIZE = 10  # Maximum concurrent connections
 
 # Global variables to store indices and query engine
 global_index_set = None
 global_query_engine = None
 global_tools = None
 
-# Cache and performance settings (optimized for better performance)
-URL_CACHE_SIZE = 100  # Reduced from 200 for better memory usage
-KNOWLEDGE_BASE_CACHE_SIZE = 500  # Reduced from 1000 for better memory usage
-MAX_CONVERSATION_HISTORY = 20  # Reduced from 50 for better memory usage
+# Cache and performance settings (optimized for better performance and stability)
+URL_CACHE_SIZE = 100  # Maximum number of URLs to cache
+KNOWLEDGE_BASE_CACHE_SIZE = 500  # Maximum knowledge base cache entries
+MAX_CONVERSATION_HISTORY = 20  # Maximum conversation turns to keep
 MAX_CONTENT_LENGTH = 3 * 1024 * 1024  # 3MB limit for content processing
+CACHE_CLEANUP_INTERVAL = 3600  # Cleanup cache every hour (seconds)
+MAX_CACHE_AGE = timedelta(hours=6)  # Maximum cache entry age
 
-# URL Cache system
+# URL Cache system with automatic cleanup
 URL_CACHE = {}
 CACHE_DURATION = timedelta(hours=6)  # Cache URLs for 6 hours
+_last_cache_cleanup = time.time()
+
+def cleanup_expired_cache():
+    """Automatically cleanup expired cache entries to prevent memory leaks."""
+    global _last_cache_cleanup, URL_CACHE
+
+    current_time = time.time()
+    if current_time - _last_cache_cleanup < CACHE_CLEANUP_INTERVAL:
+        return
+
+    try:
+        # Remove expired entries
+        expired_keys = []
+        for key, value in URL_CACHE.items():
+            if datetime.now() - value['timestamp'] > CACHE_DURATION:
+                expired_keys.append(key)
+
+        for key in expired_keys:
+            del URL_CACHE[key]
+
+        # Enforce size limit
+        if len(URL_CACHE) > URL_CACHE_SIZE:
+            # Remove oldest entries
+            sorted_cache = sorted(URL_CACHE.items(), key=lambda x: x[1]['timestamp'])
+            for key, _ in sorted_cache[:len(URL_CACHE) - URL_CACHE_SIZE]:
+                del URL_CACHE[key]
+
+        _last_cache_cleanup = current_time
+        logger.info(f"Cache cleanup completed: removed {len(expired_keys)} expired entries, current size: {len(URL_CACHE)}")
+    except Exception as e:
+        logger.error(f"Cache cleanup error: {e}")
+        _last_cache_cleanup = current_time
+
+async def retry_async_operation(operation, max_retries=MAX_RETRIES, delay=RETRY_DELAY, *args, **kwargs):
+    """
+    Retry an async operation with exponential backoff for better stability.
+
+    Args:
+        operation: Async function to retry
+        max_retries: Maximum number of retry attempts
+        delay: Initial delay between retries (seconds)
+        *args, **kwargs: Arguments to pass to the operation
+
+    Returns:
+        Result of the operation if successful
+
+    Raises:
+        Last exception if all retries fail
+    """
+    last_exception = None
+
+    for attempt in range(max_retries):
+        try:
+            result = await operation(*args, **kwargs)
+            if attempt > 0:
+                logger.info(f"Operation succeeded after {attempt + 1} attempts")
+            return result
+        except asyncio.TimeoutError as e:
+            last_exception = e
+            if attempt < max_retries - 1:
+                wait_time = delay * (2 ** attempt)  # Exponential backoff
+                logger.warning(f"Timeout error on attempt {attempt + 1}/{max_retries}, retrying in {wait_time}s...")
+                await asyncio.sleep(wait_time)
+            else:
+                logger.error(f"Operation failed after {max_retries} attempts: Timeout")
+        except Exception as e:
+            last_exception = e
+            if attempt < max_retries - 1:
+                wait_time = delay * (2 ** attempt)
+                logger.warning(f"Error on attempt {attempt + 1}/{max_retries}: {str(e)[:100]}, retrying in {wait_time}s...")
+                await asyncio.sleep(wait_time)
+            else:
+                logger.error(f"Operation failed after {max_retries} attempts: {str(e)[:100]}")
+
+    raise last_exception
+
+def graceful_shutdown(signum=None, frame=None):
+    """Handle graceful shutdown to cleanup resources."""
+    try:
+        logger.info("Initiating graceful shutdown...")
+
+        # Clear caches
+        global URL_CACHE, CONVERSATION_STORAGE
+        URL_CACHE.clear()
+        CONVERSATION_STORAGE.clear()
+
+        logger.info("Shutdown complete")
+    except Exception as e:
+        logger.error(f"Error during shutdown: {e}")
+
+# Register shutdown handlers
+atexit.register(graceful_shutdown)
+signal.signal(signal.SIGTERM, graceful_shutdown)
+signal.signal(signal.SIGINT, graceful_shutdown)
 
 # Get OpenAI API key from environment variable
 openai_api_key = os.getenv("OPENAI_API_KEY")
@@ -97,19 +206,41 @@ conversation_history = []
 CONVERSATION_STORAGE = {}
 
 def add_to_conversation_storage(user_id: str, role: str, content: str):
-    """Add conversation entry to persistent storage."""
-    if user_id not in CONVERSATION_STORAGE:
-        CONVERSATION_STORAGE[user_id] = []
-    
-    CONVERSATION_STORAGE[user_id].append({
-        "role": role,
-        "content": content,
-        "timestamp": datetime.now().isoformat()
-    })
-    
-    # Keep only last 20 entries for memory management
-    if len(CONVERSATION_STORAGE[user_id]) > 20:
-        CONVERSATION_STORAGE[user_id] = CONVERSATION_STORAGE[user_id][-20:]
+    """Add conversation entry to persistent storage with memory management."""
+    try:
+        if user_id not in CONVERSATION_STORAGE:
+            CONVERSATION_STORAGE[user_id] = []
+
+        # Truncate very long content to prevent memory issues
+        max_content_length = 10000  # 10K chars per message
+        if len(content) > max_content_length:
+            content = content[:max_content_length] + "... [truncated]"
+
+        CONVERSATION_STORAGE[user_id].append({
+            "role": role,
+            "content": content,
+            "timestamp": datetime.now().isoformat()
+        })
+
+        # Keep only last 20 entries for memory management
+        if len(CONVERSATION_STORAGE[user_id]) > MAX_CONVERSATION_HISTORY:
+            CONVERSATION_STORAGE[user_id] = CONVERSATION_STORAGE[user_id][-MAX_CONVERSATION_HISTORY:]
+
+        # Cleanup old user sessions (older than 24 hours)
+        current_time = datetime.now()
+        users_to_remove = []
+        for uid, messages in CONVERSATION_STORAGE.items():
+            if messages:
+                last_msg_time = datetime.fromisoformat(messages[-1]['timestamp'])
+                if current_time - last_msg_time > timedelta(hours=24):
+                    users_to_remove.append(uid)
+
+        for uid in users_to_remove:
+            del CONVERSATION_STORAGE[uid]
+            logger.debug(f"Removed inactive user session: {uid}")
+
+    except Exception as e:
+        logger.error(f"Error adding to conversation storage: {e}")
 
 def get_conversation_context(user_id: str = "default", last_n: int = 5) -> str:
     """Get conversation context for the current user."""
@@ -230,19 +361,33 @@ def get_cached_url_content(url: str) -> str:
     return ""
 
 def cache_url_content(url: str, content: str):
-    """Cache URL content."""
-    cache_key = get_url_cache_key(url)
-    URL_CACHE[cache_key] = {
-        'content': content,
-        'timestamp': datetime.now(),
-        'url': url
-    }
-    
-    # Keep cache size reasonable (max 100 URLs)
-    if len(URL_CACHE) > 100:
-        # Remove oldest entries
-        oldest_key = min(URL_CACHE.keys(), key=lambda k: URL_CACHE[k]['timestamp'])
-        del URL_CACHE[oldest_key]
+    """Cache URL content with automatic cleanup and size management."""
+    try:
+        # Run cleanup before adding new entry
+        cleanup_expired_cache()
+
+        cache_key = get_url_cache_key(url)
+
+        # Validate content size to prevent memory issues
+        if len(content) > MAX_CONTENT_LENGTH:
+            logger.warning(f"Content too large to cache: {len(content)} bytes (max: {MAX_CONTENT_LENGTH})")
+            return
+
+        URL_CACHE[cache_key] = {
+            'content': content,
+            'timestamp': datetime.now(),
+            'url': url,
+            'size': len(content)
+        }
+
+        # Keep cache size reasonable
+        if len(URL_CACHE) > URL_CACHE_SIZE:
+            # Remove oldest entries
+            oldest_key = min(URL_CACHE.keys(), key=lambda k: URL_CACHE[k]['timestamp'])
+            del URL_CACHE[oldest_key]
+            logger.debug(f"Cache size limit reached, removed oldest entry")
+    except Exception as e:
+        logger.error(f"Error caching URL content: {e}")
 
 async def check_existing_knowledge(urls: list, agent) -> str:
     """Check if we have existing knowledge about the URLs in our blog storage."""
